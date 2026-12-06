@@ -1,0 +1,128 @@
+name: Publish SEO blog article
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'content/blog-article.json'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-seo-blog-article
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Publish or update WordPress blog post
+        env:
+          WP_URL: https://ipkorotkov.online
+          WP_USER: ${{ secrets.KWC_WP_USERNAME }}
+          WP_APP_PASSWORD: ${{ secrets.KWC_WP_APP_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$WP_USER" || { echo "::error::Missing KWC_WP_USERNAME"; exit 1; }
+          test -n "$WP_APP_PASSWORD" || { echo "::error::Missing KWC_WP_APP_PASSWORD"; exit 1; }
+          python3 - <<'PY'
+          import base64, html, json, os, re, sys, urllib.parse, urllib.request, urllib.error
+          from pathlib import Path
+
+          base = os.environ["WP_URL"].rstrip("/")
+          user = os.environ["WP_USER"]
+          password = os.environ["WP_APP_PASSWORD"].replace(" ", "")
+          token = base64.b64encode(f"{user}:{password}".encode()).decode()
+          headers = {
+              "Authorization": f"Basic {token}",
+              "Content-Type": "application/json; charset=utf-8",
+              "Accept": "application/json",
+              "User-Agent": "Korotkov-SEO-Blog-Publisher/1.0"
+          }
+
+          def request(path, method="GET", payload=None):
+              data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+              req = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=90) as response:
+                      raw = response.read()
+                      return json.loads(raw.decode("utf-8")) if raw else {}
+              except urllib.error.HTTPError as exc:
+                  body = exc.read().decode("utf-8", "replace")
+                  print(f"HTTP {exc.code} {method} {path}: {body[:1800]}", file=sys.stderr)
+                  raise
+
+          article = json.loads(Path("content/blog-article.json").read_text(encoding="utf-8"))
+          required = ("title", "slug", "focus_keyword", "seo_title", "seo_description", "excerpt", "content")
+          missing = [key for key in required if not str(article.get(key, "")).strip()]
+          if missing:
+              raise SystemExit("Missing required fields: " + ", ".join(missing))
+          if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", article["slug"]):
+              raise SystemExit("Slug must contain lowercase Latin letters, digits and hyphens only.")
+          plain = html.unescape(re.sub(r"<[^>]+>", " ", article["content"]))
+          words = len(re.findall(r"\w+", plain, flags=re.UNICODE))
+          if words < 650:
+              raise SystemExit(f"Article is too short: {words} words; minimum is 650.")
+          if "<h1" in article["content"].lower():
+              raise SystemExit("Do not add H1 to post content: WordPress renders the post title as H1.")
+          if "Частые вопросы" not in article["content"]:
+              raise SystemExit("FAQ section is required.")
+
+          faq_match = re.search(r'<h2>Частые вопросы</h2>(.*?)(?=<h2>|</article>)', article["content"], re.S)
+          faq_pairs = re.findall(r'<h3>(.*?)</h3>\s*<p>(.*?)</p>', faq_match.group(1), re.S) if faq_match else []
+          if not faq_pairs:
+              raise SystemExit("FAQ questions were not found.")
+          def plain_text(value):
+              return html.unescape(re.sub(r"<[^>]+>", "", value)).strip()
+          faq_schema = {
+              "@context": "https://schema.org",
+              "@type": "FAQPage",
+              "mainEntity": [
+                  {"@type": "Question", "name": plain_text(q),
+                   "acceptedAnswer": {"@type": "Answer", "text": plain_text(a)}}
+                  for q, a in faq_pairs
+              ]
+          }
+          content = article["content"]
+          schema_script = '<script type="application/ld+json">' + json.dumps(faq_schema, ensure_ascii=False) + '</script>'
+          if "</article>" in content and '"@type":"FAQPage"' not in content:
+              content = content.replace("</article>", schema_script + "</article>")
+
+          payload = {
+              "title": article["title"],
+              "slug": article["slug"],
+              "content": content,
+              "excerpt": article["excerpt"],
+              "status": "publish",
+              "comment_status": "closed",
+              "ping_status": "closed",
+              "format": "standard",
+              "meta": {
+                  "_yoast_wpseo_title": article["seo_title"],
+                  "_yoast_wpseo_metadesc": article["seo_description"],
+                  "_yoast_wpseo_focuskw": article["focus_keyword"]
+              }
+          }
+          query = urllib.parse.urlencode({"slug": article["slug"], "context": "edit", "per_page": 1})
+          existing = request("/wp-json/wp/v2/posts?" + query)
+          if existing:
+              post = request(f"/wp-json/wp/v2/posts/{existing[0]['id']}?context=edit", "POST", payload)
+              action = "UPDATED"
+          else:
+              post = request("/wp-json/wp/v2/posts", "POST", payload)
+              action = "CREATED"
+          if post.get("status") != "publish":
+              raise RuntimeError(f"WordPress did not confirm publish status: {post.get('status')}")
+          link = post.get("link", "")
+          if not link:
+              raise RuntimeError("WordPress did not return the published post URL.")
+          print(f"{action}: {article['title']} | {link} | id={post.get('id')} | words={words}")
+          meta = post.get("meta") or {}
+          if meta.get("_yoast_wpseo_title") != article["seo_title"] or meta.get("_yoast_wpseo_metadesc") != article["seo_description"]:
+              print("SEO_META_CHECK: Yoast fields were not echoed by REST; check plugin REST exposure in WordPress.")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
+              out.write(f"## Blog article {action.lower()}\n- Title: {article['title']}\n- URL: {link}\n- Words: {words}\n- Post ID: {post.get('id')}\n")
+          PY
